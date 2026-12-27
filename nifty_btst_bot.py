@@ -8,8 +8,10 @@ import pytz
 # ================= CONFIG =================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
+UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN")
 STATE_FILE = "btst_state.json"
 IST = pytz.timezone("Asia/Kolkata")
+INSTRUMENT_KEY = "NSE_INDEX|Nifty 50"
 
 TARGET_PREMIUM = 60.0
 MIN_PREMIUM = 50.0
@@ -24,63 +26,62 @@ def send_telegram(msg):
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        res = requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
-        print("Telegram status:", res.status_code, res.text)
+        requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
     except Exception as e:
         print(f"Telegram Error: {e}")
 
-def get_nse_option_chain():
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.nseindia.com/option-chain"
+def upstox_headers():
+    return {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {UPSTOX_TOKEN}"
     }
-    session = requests.Session()
-    session.get("https://www.nseindia.com", headers=headers, timeout=10)
-    time.sleep(1.5)
-    res = session.get("https://www.nseindia.com/api/option-chain-indices?symbol=NIFTY", headers=headers, timeout=15)
+
+def get_target_expiry():
+    url = "https://api.upstox.com/v2/option/contract"
+    res = requests.get(url, headers=upstox_headers(), params={"instrument_key": INSTRUMENT_KEY}, timeout=15)
     res.raise_for_status()
-    return res.json()
+    data = res.json().get("data", [])
+    expiries = sorted(list({item["expiry"] for item in data if "expiry" in item}))
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    if expiries and expiries[0] == today_str and len(expiries) > 1:
+        return expiries[1]
+    return expiries[0]
 
-def select_expiry(expiry_dates):
-    today_str = datetime.now(IST).strftime("%d-%b-%Y")
-    if expiry_dates[0] == today_str and len(expiry_dates) > 1:
-        return expiry_dates[1]
-    return expiry_dates[0]
+def get_option_chain(expiry_date):
+    url = "https://api.upstox.com/v2/option/chain"
+    params = {"instrument_key": INSTRUMENT_KEY, "expiry_date": expiry_date}
+    res = requests.get(url, headers=upstox_headers(), params=params, timeout=15)
+    res.raise_for_status()
+    return res.json().get("data", [])
 
-def find_closest_strikes(data, expiry):
+def find_closest_strikes(chain):
     best_ce, best_pe = None, None
     min_ce_diff, min_pe_diff = 999, 999
 
-    for row in data["records"]["data"]:
-        if row.get("expiryDate") != expiry:
-            continue
-        strike = row["strikePrice"]
+    for row in chain:
+        strike = int(row.get("strike_price", 0))
 
-        if "CE" in row:
-            ltp = row["CE"].get("lastPrice", 0)
-            if MIN_PREMIUM <= ltp <= MAX_PREMIUM:
-                diff = abs(ltp - TARGET_PREMIUM)
-                if diff < min_ce_diff:
-                    min_ce_diff = diff
-                    best_ce = {"strike": strike, "type": "CE", "ref_price": ltp, "trigger": round(ltp * ENTRY_MULTIPLIER, 2)}
+        ce_ltp = row.get("call_options", {}).get("market_data", {}).get("ltp", 0)
+        if MIN_PREMIUM <= ce_ltp <= MAX_PREMIUM:
+            diff = abs(ce_ltp - TARGET_PREMIUM)
+            if diff < min_ce_diff:
+                min_ce_diff = diff
+                best_ce = {"strike": strike, "type": "CE", "ref_price": ce_ltp, "trigger": round(ce_ltp * ENTRY_MULTIPLIER, 2)}
 
-        if "PE" in row:
-            ltp = row["PE"].get("lastPrice", 0)
-            if MIN_PREMIUM <= ltp <= MAX_PREMIUM:
-                diff = abs(ltp - TARGET_PREMIUM)
-                if diff < min_pe_diff:
-                    min_pe_diff = diff
-                    best_pe = {"strike": strike, "type": "PE", "ref_price": ltp, "trigger": round(ltp * ENTRY_MULTIPLIER, 2)}
+        pe_ltp = row.get("put_options", {}).get("market_data", {}).get("ltp", 0)
+        if MIN_PREMIUM <= pe_ltp <= MAX_PREMIUM:
+            diff = abs(pe_ltp - TARGET_PREMIUM)
+            if diff < min_pe_diff:
+                min_pe_diff = diff
+                best_pe = {"strike": strike, "type": "PE", "ref_price": pe_ltp, "trigger": round(pe_ltp * ENTRY_MULTIPLIER, 2)}
 
     return best_ce, best_pe
 
-def get_ltp(data, expiry, strike, opt_type):
-    for row in data["records"]["data"]:
-        if row.get("expiryDate") == expiry and row.get("strikePrice") == strike:
-            if opt_type in row:
-                return row[opt_type].get("lastPrice", 0)
+def get_ltp(chain, strike, opt_type):
+    key = "call_options" if opt_type == "CE" else "put_options"
+    for row in chain:
+        if int(row.get("strike_price", 0)) == strike:
+            return row.get(key, {}).get("market_data", {}).get("ltp", 0)
     return None
 
 def load_state():
@@ -96,8 +97,8 @@ def save_state(state):
 def send_btst_exit(state):
     t = state["active_trade"]
     try:
-        data = get_nse_option_chain()
-        exit_ltp = get_ltp(data, t["expiry"], t["strike"], t["type"]) or 0
+        chain = get_option_chain(t["expiry"])
+        exit_ltp = get_ltp(chain, t["strike"], t["type"]) or 0
         pnl_pts = round(exit_ltp - t["entry_price"], 2)
         send_telegram(
             f"🔔 *BTST EXIT ALERT (9:25 AM)*\n\n"
@@ -121,25 +122,21 @@ def run_bot():
     curr_time = now.strftime("%H:%M")
     state = load_state()
 
-    # MANUAL TEST MODE (off-market ya non-Thu/Fri par test message bhejega)
+    # MANUAL TEST MODE
     if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and (weekday not in [3, 4] or curr_time < "09:15" or curr_time >= "15:15"):
         try:
-            data = get_nse_option_chain()
-            expiry = select_expiry(data["records"]["expiryDates"])
-            ce, pe = find_closest_strikes(data, expiry)
+            expiry = get_target_expiry()
+            chain = get_option_chain(expiry)
+            ce, pe = find_closest_strikes(chain)
             ce_txt = f"{ce['strike']} CE (₹{ce['ref_price']})" if ce else "None"
             pe_txt = f"{pe['strike']} PE (₹{pe['ref_price']})" if pe else "None"
             send_telegram(
-                f"✅ *BOT TEST SUCCESSFUL!*\n\n"
-                f"Telegram + NSE Data dono working hain.\n"
+                f"✅ *UPSTOX + TELEGRAM TEST SUCCESSFUL!*\n\n"
                 f"Expiry: `{expiry}`\n"
                 f"Sample Strikes: `{ce_txt}` | `{pe_txt}`"
             )
         except Exception as e:
-            send_telegram(
-                f"✅ *Telegram Connected!*\n"
-                f"⚠️ Lekin NSE Data Fetch Fail hua:\n`{e}`"
-            )
+            send_telegram(f"⚠️ *Upstox Data Fetch Fail:*\n`{e}`")
         return
 
     has_overnight = bool(state.get("active_trade") and state.get("trade_date") != today_str)
@@ -158,11 +155,11 @@ def run_bot():
         time.sleep(15)
 
     try:
-        data = get_nse_option_chain()
-        expiry = select_expiry(data["records"]["expiryDates"])
-        ce, pe = find_closest_strikes(data, expiry)
+        expiry = get_target_expiry()
+        chain = get_option_chain(expiry)
+        ce, pe = find_closest_strikes(chain)
     except Exception as e:
-        send_telegram(f"⚠️ *9:20 AM NSE Data Fetch Fail:*\n`{e}`")
+        send_telegram(f"⚠️ *9:20 AM Upstox Data Fail:*\n`{e}`")
         if has_overnight:
             while datetime.now(IST).strftime("%H:%M") < "09:25":
                 time.sleep(15)
@@ -192,12 +189,12 @@ def run_bot():
 
         if ce or pe:
             try:
-                data = get_nse_option_chain()
+                chain = get_option_chain(expiry)
                 if not active_trade:
                     for opt in [ce, pe]:
                         if not opt:
                             continue
-                        ltp = get_ltp(data, expiry, opt["strike"], opt["type"])
+                        ltp = get_ltp(chain, opt["strike"], opt["type"])
                         if ltp and ltp >= opt["trigger"]:
                             sl = round(ltp * SL_MULTIPLIER, 2)
                             active_trade = {
@@ -219,7 +216,7 @@ def run_bot():
                             )
                             break
                 else:
-                    ltp = get_ltp(data, expiry, active_trade["strike"], active_trade["type"])
+                    ltp = get_ltp(chain, active_trade["strike"], active_trade["type"])
                     if ltp and ltp <= active_trade["sl"]:
                         send_telegram(
                             f"🛑 *STOP LOSS HIT (Intraday)*\n\n"
