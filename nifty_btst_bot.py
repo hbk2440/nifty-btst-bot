@@ -20,6 +20,8 @@ ENTRY_MULTIPLIER = 1.50   # +50%
 SL_MULTIPLIER = 0.50      # -50%
 # ==========================================
 
+LAST_UPDATE_ID = 0
+
 def send_telegram(msg):
     if not BOT_TOKEN or not CHAT_ID:
         print("Missing BOT_TOKEN or CHAT_ID")
@@ -29,6 +31,62 @@ def send_telegram(msg):
         requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
     except Exception as e:
         print(f"Telegram Error: {e}")
+
+def check_telegram_commands(state, expiry=None, ce=None, pe=None):
+    global LAST_UPDATE_ID
+    if not BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+    params = {"offset": LAST_UPDATE_ID + 1, "timeout": 1}
+    try:
+        res = requests.get(url, params=params, timeout=5).json()
+        for item in res.get("result", []):
+            LAST_UPDATE_ID = item["update_id"]
+            msg = item.get("message", {})
+            if str(msg.get("chat", {}).get("id")) != str(CHAT_ID):
+                continue
+            text = msg.get("text", "").strip().lower()
+
+            if text == "/status":
+                t = state.get("active_trade")
+                if t:
+                    send_telegram(
+                        f"📊 *BOT STATUS: ACTIVE TRADE*\n\n"
+                        f"Option: `NIFTY {t['strike']} {t['type']}` ({t['expiry']})\n"
+                        f"Entry: ₹{t['entry_price']}\n"
+                        f"SL (50%): ₹{t['sl']}\n"
+                        f"Exit: Next Trading Day 9:25 AM"
+                    )
+                else:
+                    send_telegram(
+                        f"✅ *BOT STATUS: RUNNING*\n"
+                        f"Abhi koi active trade nahi hai. Bot +50% breakout monitor kar raha hai."
+                    )
+
+            elif text == "/watchlist":
+                if expiry and (ce or pe):
+                    w_msg = f"📌 *TODAY'S WATCHLIST* (`{expiry}`)\n\n"
+                    if ce:
+                        w_msg += f"🟢 *CE:* `{ce['strike']} CE` | 9:20: ₹{ce['ref_price']} | Buy Above: *₹{ce['trigger']}*\n"
+                    if pe:
+                        w_msg += f"🔴 *PE:* `{pe['strike']} PE` | 9:20: ₹{pe['ref_price']} | Buy Above: *₹{pe['trigger']}*\n"
+                    send_telegram(w_msg)
+                else:
+                    send_telegram("📌 Abhi watchlist set nahi hui hai (9:20 AM par update hoti hai).")
+
+            elif text == "/backtest":
+                send_telegram(
+                    f"📈 *NIFTY ₹60 BTST BACKTEST (Thu + Fri)*\n"
+                    f"Period: 2 Years (AlgoTest, 1 Lot)\n\n"
+                    f"• *Total Profit:* +₹1,76,566\n"
+                    f"• *Win Rate:* 51.63%\n"
+                    f"• *Profit Factor:* 2.01\n"
+                    f"• *Reward : Risk:* 1.89\n"
+                    f"• *Max Drawdown:* -₹22,198\n"
+                    f"• *Avg Profit/Trade:* ₹1,154"
+                )
+    except Exception as e:
+        print(f"Command check error: {e}")
 
 def upstox_headers():
     return {
@@ -124,6 +182,7 @@ def run_bot():
 
     # MANUAL TEST MODE
     if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and (weekday not in [3, 4] or curr_time < "09:15" or curr_time >= "15:15"):
+        check_telegram_commands(state)
         try:
             expiry = get_target_expiry()
             chain = get_option_chain(expiry)
@@ -147,11 +206,13 @@ def run_bot():
 
     if weekday not in [3, 4] and has_overnight:
         while datetime.now(IST).strftime("%H:%M") < "09:25":
+            check_telegram_commands(state)
             time.sleep(15)
         send_btst_exit(state)
         return
 
     while datetime.now(IST).strftime("%H:%M") < "09:20":
+        check_telegram_commands(state)
         time.sleep(15)
 
     try:
@@ -182,6 +243,7 @@ def run_bot():
 
     while datetime.now(IST).strftime("%H:%M") < "15:15":
         curr_hm = datetime.now(IST).strftime("%H:%M")
+        check_telegram_commands(state, expiry, ce, pe)
 
         if not exit_done and curr_hm >= "09:25":
             send_btst_exit(state)
