@@ -1,0 +1,38 @@
+name: NIFTY 60 BTST Bot
+
+on:
+  schedule:
+    # Mon (1), Thu (4), Fri (5) at 03:48 UTC = 9:18 AM IST
+    - cron: '48 3 * * 1,4,5'
+  workflow_dispatch:
+
+jobs:
+  run-btst-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install requests pytz
+
+      - name: Run NIFTY BTST Bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python nifty_btst_bot.py
+
+      - name: Save Overnight State
+        if: always()
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add btst_state.json 2>/dev/null || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update BTST state" && git push)
