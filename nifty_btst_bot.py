@@ -24,7 +24,8 @@ def send_telegram(msg):
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
+        res = requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
+        print("Telegram status:", res.status_code, res.text)
     except Exception as e:
         print(f"Telegram Error: {e}")
 
@@ -117,23 +118,42 @@ def run_bot():
     now = datetime.now(IST)
     weekday = now.weekday()  # 0=Mon, 3=Thu, 4=Fri
     today_str = now.strftime("%Y-%m-%d")
+    curr_time = now.strftime("%H:%M")
     state = load_state()
+
+    # MANUAL TEST MODE (off-market ya non-Thu/Fri par test message bhejega)
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and (weekday not in [3, 4] or curr_time < "09:15" or curr_time >= "15:15"):
+        try:
+            data = get_nse_option_chain()
+            expiry = select_expiry(data["records"]["expiryDates"])
+            ce, pe = find_closest_strikes(data, expiry)
+            ce_txt = f"{ce['strike']} CE (₹{ce['ref_price']})" if ce else "None"
+            pe_txt = f"{pe['strike']} PE (₹{pe['ref_price']})" if pe else "None"
+            send_telegram(
+                f"✅ *BOT TEST SUCCESSFUL!*\n\n"
+                f"Telegram + NSE Data dono working hain.\n"
+                f"Expiry: `{expiry}`\n"
+                f"Sample Strikes: `{ce_txt}` | `{pe_txt}`"
+            )
+        except Exception as e:
+            send_telegram(
+                f"✅ *Telegram Connected!*\n"
+                f"⚠️ Lekin NSE Data Fetch Fail hua:\n`{e}`"
+            )
+        return
 
     has_overnight = bool(state.get("active_trade") and state.get("trade_date") != today_str)
 
-    # Agar Monday hai aur koi overnight trade nahi hai, toh band kar do
     if weekday not in [3, 4] and not has_overnight:
         print("No overnight trade and not Thu/Fri. Exiting.")
         return
 
-    # 1. MONDAY EXIT ONLY (9:25 AM)
     if weekday not in [3, 4] and has_overnight:
         while datetime.now(IST).strftime("%H:%M") < "09:25":
             time.sleep(15)
         send_btst_exit(state)
         return
 
-    # 2. THU & FRI: 9:20 AM SETUP
     while datetime.now(IST).strftime("%H:%M") < "09:20":
         time.sleep(15)
 
@@ -160,14 +180,12 @@ def run_bot():
         msg += "🔴 *PE:* ₹50–₹75 range mein koi strike nahi.\n"
     send_telegram(msg)
 
-    # 3. LIVE MONITORING (9:20 AM - 3:15 PM)
     active_trade = None
     exit_done = not has_overnight
 
     while datetime.now(IST).strftime("%H:%M") < "15:15":
         curr_hm = datetime.now(IST).strftime("%H:%M")
 
-        # Friday 9:25 AM par Thursday wala BTST exit
         if not exit_done and curr_hm >= "09:25":
             send_btst_exit(state)
             exit_done = True
