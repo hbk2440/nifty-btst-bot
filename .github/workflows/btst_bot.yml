@@ -2,14 +2,17 @@ name: NIFTY 60 BTST Bot
 
 on:
   schedule:
-    # Mon (1), Thu (4), Fri (5) at 03:48 UTC = 9:18 AM IST
-    - cron: '48 3 * * 1,4,5'
+    # Start at 9:15 AM IST (03:45 UTC) on every Indian market weekday.
+    - cron: '45 3 * * 1-5'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  run-btst-bot:
+  morning-monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 180
 
     steps:
       - name: Checkout Repo
@@ -23,14 +26,49 @@ jobs:
       - name: Install Dependencies
         run: pip install requests pytz
 
-      - name: Run NIFTY BTST Bot
+      - name: Monitor morning session
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          BOT_PHASE: morning
         run: python nifty_btst_bot.py
 
-      - name: Save Overnight State
+      - name: Save state for afternoon job
+        if: always()
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add btst_state.json 2>/dev/null || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update BTST state" && git push)
+
+  afternoon-monitor:
+    if: github.event_name == 'schedule'
+    needs: morning-monitor
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install requests pytz
+
+      - name: Resume afternoon session
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          BOT_PHASE: afternoon
+        run: python nifty_btst_bot.py
+
+      - name: Persist overnight state
         if: always()
         run: |
           git config --local user.email "action@github.com"
