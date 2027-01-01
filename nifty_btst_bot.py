@@ -2,7 +2,9 @@ import requests
 import time
 import json
 import os
-from datetime import date, datetime
+import traceback
+from datetime import date, datetime, timedelta
+from urllib.parse import quote
 import pytz
 
 # ================= CONFIG =================
@@ -21,6 +23,17 @@ SL_MULTIPLIER = 0.50      # -50%
 # ==========================================
 
 LAST_UPDATE_ID = 0
+
+def log_exception(context):
+    details = traceback.format_exc()
+    for secret in (BOT_TOKEN, CHAT_ID, UPSTOX_TOKEN):
+        if secret:
+            details = details.replace(secret, "[REDACTED]")
+    print(f"[error] {context}\n{details}")
+
+def report_manual_status(message):
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        send_telegram(f"ℹ️ *BTST manual run:* {message}")
 
 def _telegram_payload(response, operation):
     try:
@@ -50,8 +63,8 @@ def send_telegram(msg):
             url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10
         )
         _telegram_payload(response, "sendMessage")
-    except requests.RequestException as e:
-        print(f"Telegram sendMessage request failed: {e}")
+    except requests.RequestException:
+        log_exception("Telegram sendMessage request failed")
 
 def check_telegram_commands(state, expiry=None, ce=None, pe=None):
     global LAST_UPDATE_ID
@@ -109,8 +122,8 @@ def check_telegram_commands(state, expiry=None, ce=None, pe=None):
                     f"• *Max Drawdown:* -₹22,198\n"
                     f"• *Avg Profit/Trade:* ₹1,154"
                 )
-    except requests.RequestException as e:
-        print(f"Telegram getUpdates request failed: {e}")
+    except requests.RequestException:
+        log_exception("Telegram getUpdates request failed")
 
 def upstox_headers():
     return {
@@ -166,19 +179,72 @@ def get_target_expiry():
     payload = upstox_get(url, {"instrument_key": INSTRUMENT_KEY})
     today = datetime.now(IST).date()
     expiries = set()
-    for item in payload.get("data", []):
+    contracts = payload.get("data") or []
+    if not isinstance(contracts, list):
+        raise RuntimeError("Upstox option-contract response data was not a list")
+    for item in contracts:
         expiry = item.get("expiry")
         if expiry:
             expiries.add(date.fromisoformat(expiry[:10]))
     future_expiries = sorted(expiry for expiry in expiries if expiry > today)
+    print(
+        f"[market-data] Option contracts: {len(contracts)} rows; "
+        f"{len(future_expiries)} future expiries for {INSTRUMENT_KEY}."
+    )
     if not future_expiries:
         raise RuntimeError(f"Upstox returned no option expiry after {today.isoformat()}")
     return future_expiries[0].isoformat()
 
+def has_current_session_candle():
+    encoded_key = quote(INSTRUMENT_KEY, safe="")
+    url = f"https://api.upstox.com/v3/historical-candle/intraday/{encoded_key}/minutes/1"
+    payload = upstox_get(url, {})
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError("Upstox intraday-candle response data was not an object")
+    candles = data.get("candles") or []
+    if not isinstance(candles, list):
+        raise RuntimeError("Upstox intraday-candle response candles was not a list")
+
+    now = datetime.now(IST)
+    today_candles = []
+    for candle in candles:
+        if not isinstance(candle, (list, tuple)) or not candle:
+            continue
+        try:
+            timestamp = datetime.fromisoformat(candle[0])
+        except (TypeError, ValueError):
+            continue
+        if timestamp.tzinfo is None:
+            timestamp = IST.localize(timestamp)
+        else:
+            timestamp = timestamp.astimezone(IST)
+        if timestamp.date() == now.date() and timestamp <= now:
+            today_candles.append(timestamp)
+
+    latest = max(today_candles, default=None)
+    is_fresh = latest is not None and now - latest <= timedelta(minutes=5)
+    print(
+        f"[market-data] Intraday candles for {INSTRUMENT_KEY}: {len(candles)} rows; "
+        f"latest current-day candle: {latest.isoformat() if latest else 'none'}; "
+        f"current session data: {'fresh' if is_fresh else 'missing or stale'}."
+    )
+    return is_fresh
+
 def get_option_chain(expiry_date):
     url = "https://api.upstox.com/v2/option/chain"
     params = {"instrument_key": INSTRUMENT_KEY, "expiry_date": expiry_date}
-    return upstox_get(url, params).get("data", [])
+    payload = upstox_get(url, params)
+    chain = payload.get("data") or []
+    if not isinstance(chain, list):
+        raise RuntimeError("Upstox option-chain response data was not a list")
+    print(
+        f"[market-data] Option chain for {INSTRUMENT_KEY} ({expiry_date}): "
+        f"{len(chain)} rows."
+    )
+    if not chain:
+        print("[market-data] Empty option chain; no entries will be monitored.")
+    return chain
 
 def find_closest_strikes(chain):
     best_ce, best_pe = None, None
@@ -223,7 +289,11 @@ def send_btst_exit(state):
     t = state["active_trade"]
     try:
         chain = get_option_chain(t["expiry"])
-        exit_ltp = get_ltp(chain, t["strike"], t["type"]) or 0
+        exit_ltp = get_ltp(chain, t["strike"], t["type"])
+        if not exit_ltp:
+            raise RuntimeError(
+                f"No exit quote returned for NIFTY {t['strike']} {t['type']}"
+            )
         pnl_pts = round(exit_ltp - t["entry_price"], 2)
         send_telegram(
             f"🔔 *BTST EXIT ALERT (9:25 AM)*\n\n"
@@ -232,12 +302,13 @@ def send_btst_exit(state):
             f"Exit LTP: ₹{exit_ltp}\n"
             f"Est. P&L: `{pnl_pts:+} pts`"
         )
-    except Exception as e:
-        print(f"BTST exit data fetch failed: {e}")
+    except Exception:
+        log_exception("BTST exit data fetch failed")
         send_telegram(
             f"🔔 *BTST EXIT ALERT (9:25 AM)*\n"
             f"Please exit `NIFTY {t['strike']} {t['type']}` manually."
         )
+        return
     state["active_trade"] = None
     save_state(state)
 
@@ -253,23 +324,24 @@ def run_bot():
     state = load_state()
     print(
         f"[startup] NIFTY BTST bot started at {now.strftime('%Y-%m-%d %H:%M:%S %Z')} "
-        f"(phase: {phase}) "
-        f"(Upstox token: {'configured' if UPSTOX_TOKEN else 'missing'}, "
-        f"Telegram: {'configured' if BOT_TOKEN and CHAT_ID else 'not configured'})"
+        f"(phase: {phase})"
     )
+    for key, configured in (
+        ("UPSTOX_ACCESS_TOKEN", UPSTOX_TOKEN),
+        ("TELEGRAM_BOT_TOKEN", BOT_TOKEN),
+        ("TELEGRAM_CHAT_ID", CHAT_ID),
+    ):
+        print(f"[config] {key}: {'present' if configured else 'missing'}")
     missing_config = []
     if not UPSTOX_TOKEN:
         missing_config.append("UPSTOX_ACCESS_TOKEN")
-    if not BOT_TOKEN:
-        missing_config.append("TELEGRAM_BOT_TOKEN")
-    if not CHAT_ID:
-        missing_config.append("TELEGRAM_CHAT_ID")
     if missing_config:
         message = f"[startup] ERROR: missing required configuration: {', '.join(missing_config)}"
         print(message)
-        if "UPSTOX_ACCESS_TOKEN" in missing_config and BOT_TOKEN and CHAT_ID:
-            send_telegram("⚠️ Bot startup failed: UPSTOX_ACCESS_TOKEN is not configured.")
-        raise RuntimeError(message)
+        report_manual_status("not run because UPSTOX_ACCESS_TOKEN is missing.")
+        return
+    if not BOT_TOKEN or not CHAT_ID:
+        print("[startup] Telegram notifications unavailable; market monitoring will continue.")
 
     # MANUAL TEST MODE
     if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and (weekday not in [3, 4] or curr_time < "09:15" or curr_time >= "15:15"):
@@ -280,21 +352,23 @@ def run_bot():
             ce, pe = find_closest_strikes(chain)
             ce_txt = f"{ce['strike']} CE (₹{ce['ref_price']})" if ce else "None"
             pe_txt = f"{pe['strike']} PE (₹{pe['ref_price']})" if pe else "None"
-            send_telegram(
-                f"✅ *UPSTOX + TELEGRAM TEST SUCCESSFUL!*\n\n"
-                f"Expiry: `{expiry}`\n"
-                f"Sample Strikes: `{ce_txt}` | `{pe_txt}`"
+            print(f"[watchlist] Expiry {expiry}; CE {ce_txt}; PE {pe_txt}.")
+            report_manual_status(
+                f"data check completed for expiry {expiry}; sample strikes: {ce_txt} | {pe_txt}. "
+                "No BTST signal was monitored outside the active session."
             )
-        except Exception as e:
-            print(f"Manual Upstox test failed: {e}")
-            send_telegram(f"⚠️ *Upstox Data Fetch Fail:*\n`{e}`")
+        except Exception:
+            log_exception("Manual Upstox data check failed")
+            report_manual_status("data check failed; see the workflow log for details.")
         return
 
     if phase == "morning" and curr_time >= phase_end:
         print(f"[startup] Morning job started at {curr_time}, after its {phase_end} cutoff; skipping.")
+        report_manual_status("morning window has ended; no signal was monitored.")
         return
     if phase == "afternoon" and curr_time >= phase_end:
         print(f"[startup] Afternoon job started at {curr_time}, after market close; skipping.")
+        report_manual_status("market window has ended; no signal was monitored.")
         return
 
     has_overnight = bool(state.get("active_trade") and state.get("trade_date") != today_str)
@@ -306,6 +380,7 @@ def run_bot():
 
     if weekday not in [3, 4] and not has_overnight:
         print("[heartbeat] No overnight trade and not Thu/Fri; no setup monitoring is scheduled today.")
+        report_manual_status("no BTST setup is scheduled today; no signal was triggered.")
         return
 
     if weekday not in [3, 4] and has_overnight:
@@ -313,6 +388,7 @@ def run_bot():
             check_telegram_commands(state)
             time.sleep(15)
         send_btst_exit(state)
+        report_manual_status("overnight trade exit check completed.")
         return
 
     if phase == "afternoon":
@@ -325,19 +401,30 @@ def run_bot():
         else:
             expiry, ce, pe = None, None, None
             print("[resume] No saved watchlist for today; new entries are disabled.")
-            send_telegram("⚠️ Afternoon job has no saved morning watchlist; continuing active-trade monitoring only.")
+            if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+                send_telegram("⚠️ Afternoon job has no saved morning watchlist; continuing active-trade monitoring only.")
     else:
         while datetime.now(IST).strftime("%H:%M") < "09:20":
             check_telegram_commands(state)
             time.sleep(15)
 
         try:
+            if not has_current_session_candle():
+                print(
+                    "[market-data] No fresh NIFTY candle for today; treating the session as closed "
+                    "or data as temporarily unavailable. Skipping new-entry monitoring."
+                )
+                report_manual_status(
+                    "no fresh NIFTY intraday data was available; this may be a market holiday "
+                    "or a temporary data delay, so no entry setup was armed."
+                )
+                return
             expiry = get_target_expiry()
             chain = get_option_chain(expiry)
             ce, pe = find_closest_strikes(chain)
-        except Exception as e:
-            print(f"Initial market data fetch failed: {e}")
-            send_telegram(f"⚠️ *9:20 AM Upstox Data Fail:*\n`{e}`")
+        except Exception:
+            log_exception("Initial market data fetch failed")
+            report_manual_status("market data could not be fetched; see the workflow log for details.")
             if has_overnight:
                 while datetime.now(IST).strftime("%H:%M") < "09:25":
                     time.sleep(15)
@@ -358,7 +445,8 @@ def run_bot():
             msg += f"🔴 *PE:* `{pe['strike']} PE` | 9:20: ₹{pe['ref_price']} | Buy Above: *₹{pe['trigger']}*\n"
         else:
             msg += "🔴 *PE:* ₹50–₹75 range mein koi strike nahi.\n"
-        send_telegram(msg)
+        if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            send_telegram(msg)
         state["watchlist"] = {"date": today_str, "expiry": expiry, "ce": ce, "pe": pe}
         save_state(state)
 
@@ -421,12 +509,19 @@ def run_bot():
                         state["trade_closed_date"] = today_str
                         active_trade = None
                         save_state(state)
-            except Exception as e:
-                print(f"Option monitoring error: {e}")
+            except Exception:
+                log_exception("Option monitoring error")
 
         time.sleep(30)
     save_state(state)
     print(f"[complete] {phase} monitoring finished at {datetime.now(IST).strftime('%H:%M:%S %Z')}.")
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        triggered = state.get("trade_date") == today_str and state.get("active_trade")
+        report_manual_status(
+            "a BTST signal is active."
+            if triggered
+            else "monitoring finished; no BTST signal was triggered."
+        )
 
 if __name__ == "__main__":
     run_bot()
